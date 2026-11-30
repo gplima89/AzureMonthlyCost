@@ -1,0 +1,7 @@
+# Generated cost reports contain confidential billing data, resource names, IDs and tags.
+AzureCostReport_*/
+*.xlsx
+*.partial.xlsx
+*.csv
+!tests/**/*.csv
+run.log
