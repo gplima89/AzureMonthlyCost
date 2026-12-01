@@ -103,7 +103,7 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'Continue'
 
-$script:ScriptVersion = '1.0.0'
+$script:ScriptVersion = '1.1.0'
 $script:ApiQuery = '2023-11-01'
 $script:ApiCostDetails = '2025-03-01'
 $script:ApiArg = '2022-10-01'
@@ -118,6 +118,8 @@ $script:Auth = $null
 $script:QueryAggName = 'Cost'
 $script:QueryUseTop = $true
 $script:PauseUntil = @{ Query = [datetime]::MinValue; CostDetails = [datetime]::MinValue }
+$script:DeniedScopes = @{}
+$script:SummaryAccess = @{}
 $script:QpuLog = [System.Collections.Generic.Queue[object]]::new()
 $script:ScopeCalls = @{}
 $script:Stats = [ordered]@{ ApiCalls = 0; Throttled = 0; Retries = 0; QpuUsed = 0.0; BytesDownloaded = [long]0; Fallbacks = 0 }
@@ -191,6 +193,14 @@ function Get-RetryDelaySeconds {
 }
 
 function Test-RetryableStatus { param([int]$Status) return $Status -in 0, 408, 409, 429, 500, 502, 503, 504 }
+
+# Authorization (RBAC) denials are final. Cost Management reports them as HTTP 401 'RBACAccessDenied',
+# which must not be confused with an expired token (also 401).
+function Test-PermissionDenied {
+    param([AzCostReport.HttpResult]$Result)
+    if ($Result.Status -eq 403) { return $true }
+    return $Result.Status -eq 401 -and $Result.ShortBody(2000) -match 'RBACAccessDenied|AuthorizationFailed|does not have authorization|LinkedAuthorizationFailed'
+}
 #endregion
 
 #region ---------- engine ----------
@@ -304,7 +314,7 @@ function Invoke-ArmRequest {
         $r = [AzCostReport.Http]::Send($Method, $full, (Get-ArmToken), $json, $RequestTimeoutSeconds)
         $script:Stats.ApiCalls++
         if ($r.Status -ge 200 -and $r.Status -lt 300) { return $r }
-        if ($r.Status -eq 401 -and -not $authRetried) { $authRetried = $true; $null = Get-ArmToken -Force; $attempt--; continue }
+        if ($r.Status -eq 401 -and -not $authRetried -and -not (Test-PermissionDenied $r)) { $authRetried = $true; $null = Get-ArmToken -Force; $attempt--; continue }
         if (-not (Test-RetryableStatus $r.Status) -or $attempt -ge $MaxAttempts) {
             if ($AllowFailure) { return $r }
             throw "$Stage failed: HTTP $($r.Status) $($r.ShortBody(800))"
@@ -677,9 +687,34 @@ function Invoke-Preflight {
         $body = New-QueryBody -From $from -To $to
         $script:Cfg = $savedCfg
         $r = Invoke-ArmRequest -Method POST -Url "$ps/providers/Microsoft.CostManagement/query?api-version=$($script:ApiQuery)" -Body $body -Stage 'Cost API probe' -AllowFailure -MaxAttempts 3
+        $script:SummaryAccess[$ps.ToLowerInvariant()] = if ($r.Status -in 200, 204) { 'OK' } elseif (Test-PermissionDenied $r) { 'Denied' } else { 'Unknown' }
         if ($r.Status -in 200, 204) { & $add "Cost Management access ($ps)" 'Pass' "Query API probe succeeded (HTTP $($r.Status); about 1 QPU consumed)." '' }
         elseif ($r.Status -in 401, 403) { & $add "Cost Management access ($ps)" 'Fail' "HTTP $($r.Status): $($r.ShortBody(300))" 'Grant Cost Management Reader (subscription/management group) or a billing reader role (EA enrollment reader / MCA billing profile reader) on billing scopes.' }
         else { & $add "Cost Management access ($ps)" 'Warn' "HTTP $($r.Status): $($r.ShortBody(300))" 'Verify the scope format and agreement type (see README troubleshooting).' }
+    }
+
+    # Optional scope-summary access (reconciliation and pricing/charge breakdowns). A denial here is not fatal:
+    # the run skips those queries instead of failing them one by one.
+    $summaryCandidates = if ($SkipScopeSummary) { @() } elseif ($SummaryScope) { @($SummaryScope) } elseif ($CostDetailsScope) { @($CostDetailsScope | Where-Object { Test-BillingScope $_ }) }
+    elseif ($ManagementGroupId) { @($ManagementGroupId | ForEach-Object { "/providers/Microsoft.Management/managementGroups/$_" }) }
+    else { @("/providers/Microsoft.Management/managementGroups/$($script:Auth.TenantId)") }
+    foreach ($ss in @($summaryCandidates | Where-Object { $_ })) {
+        $key = $ss.ToLowerInvariant()
+        if (-not $script:SummaryAccess.ContainsKey($key)) {
+            $savedCfg = $script:Cfg
+            $script:Cfg = [pscustomobject]@{ CostType = $CostType }
+            $body = New-QueryBody -From $from -To $to
+            $script:Cfg = $savedCfg
+            $r = Invoke-ArmRequest -Method POST -Url "$ss/providers/Microsoft.CostManagement/query?api-version=$($script:ApiQuery)" -Body $body -Stage 'Summary scope probe' -AllowFailure -MaxAttempts 3
+            $script:SummaryAccess[$key] = if ($r.Status -in 200, 204) { 'OK' } elseif (Test-PermissionDenied $r) { 'Denied' } else { 'Unknown' }
+            $detail = "HTTP $($r.Status)$(if ($r.Status -notin 200, 204) { ": $($r.ShortBody(200))" })"
+        }
+        else { $detail = 'checked above' }
+        switch ($script:SummaryAccess[$key]) {
+            'OK' { & $add "Summary scope ($ss)" 'Pass' "Reconciliation and pricing/charge breakdowns available ($detail)." '' }
+            'Denied' { & $add "Summary scope ($ss)" 'Warn' "No Cost Management access ($detail). Reconciliation and pricing/charge breakdowns will be skipped; cost data is not affected." 'Grant Cost Management Reader on this scope, pass a scope you can read with -SummaryScope, or use -SkipScopeSummary.' }
+            default { & $add "Summary scope ($ss)" 'Warn' "Probe inconclusive ($detail); the run will still try it." 'If it fails during the run, use -SummaryScope or -SkipScopeSummary.' }
+        }
     }
 
     $br = Invoke-ArmRequest -Method GET -Url "/providers/Microsoft.Billing/billingAccounts?api-version=$($script:ApiBilling)" -Stage 'Billing accounts' -AllowFailure -MaxAttempts 2
@@ -823,12 +858,30 @@ function Register-ScopeCall {
 }
 
 function Set-JobFailed {
-    param($Job, [string]$Message, [int]$Status = 0)
+    param($Job, [string]$Message, [int]$Status = 0, [switch]$Quiet)
     $Job.State = 'Failed'; $Job.Error = $Message; $Job.HttpStatus = $Status; $Job.Busy = $false
     $Job.CompletedUtc = [datetime]::UtcNow.ToString('o')
     if ($Job.TmpFile -and (Test-Path -LiteralPath $Job.TmpFile)) { Remove-Item -LiteralPath $Job.TmpFile -Force -ErrorAction SilentlyContinue }
+    if ($Quiet) { return }
     $scope = if ($Job.SubscriptionId) { $Job.SubscriptionId } else { $Job.Scope }
     Add-RunError -Warning:$Job.Optional -Stage "$($Job.Kind)$(if ($Job.Dimension) { ":$($Job.Dimension)" })" -Scope $scope -Month $Job.MonthLabel -HttpStatus $Status -Message $Message
+}
+
+# Circuit breaker: after the first authorization denial on a scope, every remaining job for that scope is skipped
+# (one warning per scope instead of one per job, and no wasted calls against the per-scope rate limit).
+function Set-ScopeDenied {
+    param($Job, [AzCostReport.HttpResult]$R)
+    $key = $Job.ScopeKey
+    if ($script:DeniedScopes.ContainsKey($key)) { Skip-DeniedJob $Job; return }
+    $script:DeniedScopes[$key] = [pscustomobject]@{ Scope = $Job.Scope; Kind = $Job.Kind; Optional = [bool]$Job.Optional; Status = $R.Status; Message = $R.ShortBody(400); Skipped = 0 }
+    Set-JobFailed $Job "Access denied (HTTP $($R.Status)): $($R.ShortBody(400))" $R.Status
+}
+
+function Skip-DeniedJob {
+    param($Job)
+    $d = $script:DeniedScopes[$Job.ScopeKey]
+    $d.Skipped++
+    Set-JobFailed $Job "Skipped: access to $($d.Scope) was denied (HTTP $($d.Status))." $d.Status -Quiet
 }
 
 function Set-JobRetry {
@@ -908,6 +961,7 @@ function Complete-QueryCall {
         return
     }
     if (Test-RetryableStatus $R.Status) { Set-JobRetry $Job $R 'Query'; return }
+    if (Test-PermissionDenied $R) { Set-ScopeDenied $Job $R; return }
     if ($R.Status -eq 401 -and -not $Job.AuthRetried) { $Job.AuthRetried = $true; $null = Get-ArmToken -Force; return }
     $body = $R.ShortBody(1000)
     if ($R.Status -eq 400 -and $Job.Url -match '[?&]\$top=' -and $body -match '\$top|top') {
@@ -983,6 +1037,7 @@ function Test-JobOutput {
 function Complete-CostDetailsCall {
     param($Job, [AzCostReport.HttpResult]$R)
     $phase = $Job.State
+    if (Test-PermissionDenied $R) { Set-ScopeDenied $Job $R; return }
     if ($R.Status -eq 401 -and -not $Job.AuthRetried) { $Job.AuthRetried = $true; $null = Get-ArmToken -Force; return }
     if ($phase -eq 'Submit') {
         if ($R.Status -eq 202) {
@@ -1044,6 +1099,7 @@ function Invoke-TryStartJob {
     param($Job, [hashtable]$C, $Inflight)
     $now = $C.Now
     if ($Job.Busy -or $Job.State -in 'Done', 'Failed' -or $Job.NotBefore -gt $now) { return 'not-ready' }
+    if ($script:DeniedScopes.ContainsKey($Job.ScopeKey)) { Skip-DeniedJob $Job; return 'not-ready' }
     switch ($Job.State) {
         'Ready' {
             if ($C.Api -ge $MaxConcurrency -or $script:PauseUntil.Query -gt $now -or -not (Test-QpuAvailable $C.Sums $Job.Qpu)) { return 'blocked-global' }
@@ -1181,6 +1237,12 @@ function Invoke-CollectionScheduler {
     $done = 0; $failed = 0
     foreach ($j in $Jobs) { if ($j.State -eq 'Done') { $done++ } elseif ($j.State -eq 'Failed') { $failed++ } }
     Write-Log "Collection finished: $done done, $failed failed, $($script:Stats.ApiCalls) API calls, $($script:Stats.Throttled) throttled responses, $($script:Stats.Fallbacks) Cost Details->Query fallbacks."
+    foreach ($d in $script:DeniedScopes.Values) {
+        if ($d.Skipped -gt 0) {
+            $what = if ($d.Optional) { 'optional scope-summary queries (reconciliation / pricing breakdowns)' } else { "$($d.Kind) jobs" }
+            Add-RunError -Warning:$d.Optional -Stage 'Access denied' -Scope $d.Scope -HttpStatus $d.Status -Message "Skipped $($d.Skipped) more $what for this scope after the first denial. Grant Cost Management Reader there, or use -SummaryScope / -SkipScopeSummary."
+        }
+    }
 }
 #endregion
 
@@ -1409,9 +1471,14 @@ function Add-WidePivot {
     $ws = Get-Sheet $Package $Name
     $ws.Cells['A1'].Value = "$Name (pivot table - refreshes when opened in Excel; source: PivotSource sheet, currency filter available)"
     $ws.Cells['A1'].Style.Font.Bold = $true
-    $src = $SourceSheet.Cells[$SourceSheet.Dimension.Address]
-    $pt = $ws.PivotTables.Add($ws.Cells['A4'], $src, ('pt' + ($Name -replace '[^A-Za-z0-9]', '')))
-    foreach ($f in $Filters) { if ($pt.Fields[$f]) { $null = $pt.PageFields.Add($pt.Fields[$f]) } }
+    $srcRange = $SourceSheet.Cells[$SourceSheet.Dimension.Address]
+    $headers = @(for ($c = 1; $c -le $SourceSheet.Dimension.End.Column; $c++) { [string]$SourceSheet.Cells[1, $c].Value })
+    $pageFields = @($Filters | Where-Object { $_ -in $headers })
+    # Excel draws report filters in the rows just above the pivot body (one per filter, then a blank row).
+    # Keep them below the title (row 1) and a spacer (row 2); otherwise Excel silently refuses to render the pivot.
+    $bodyRow = 4 + $pageFields.Count
+    $pt = $ws.PivotTables.Add($ws.Cells["A$bodyRow"], $srcRange, ('pt' + ($Name -replace '[^A-Za-z0-9]', '')))
+    foreach ($f in $pageFields) { $null = $pt.PageFields.Add($pt.Fields[$f]) }
     foreach ($f in $Rows) { if ($pt.Fields[$f]) { $null = $pt.RowFields.Add($pt.Fields[$f]) } }
     foreach ($m in @($MonthColumns) + 'Total') {
         $df = $pt.DataFields.Add($pt.Fields[$m])
@@ -1759,6 +1826,13 @@ function Invoke-Main {
         elseif ($ManagementGroupId) { @($ManagementGroupId | ForEach-Object { "/providers/Microsoft.Management/managementGroups/$_" }) }
         else { @("/providers/Microsoft.Management/managementGroups/$($script:Auth.TenantId)") }
         if ($plan.LocalOnly -and -not $SummaryScope -and -not $SkipScopeSummary) { $script:Notes.Add('Reconciliation and scope-level breakdowns were skipped because some filters (wildcards or location) can only be applied locally.') }
+        $deniedSummary = @($summaryScopes | Where-Object { $_ -and $script:SummaryAccess[$_.ToLowerInvariant()] -eq 'Denied' })
+        if ($deniedSummary.Count -gt 0) {
+            $summaryScopes = @($summaryScopes | Where-Object { $_ -notin $deniedSummary })
+            $msg = "No Cost Management access at $($deniedSummary -join ', '); reconciliation and pricing/charge breakdowns from that scope were skipped (cost data is not affected). Grant Cost Management Reader there, or use -SummaryScope / -SkipScopeSummary."
+            Add-RunError -Warning -Stage 'Summary scope' -Scope ($deniedSummary -join ', ') -HttpStatus 401 -Message $msg
+            $script:Notes.Add($msg)
+        }
         $restrict = -not ($eng -eq 'CostDetails' -and $cdScopes.Count -gt 0 -and -not $SubscriptionId -and -not $ManagementGroupId)
         $script:Cfg = [pscustomobject]@{
             CostType = $CostType; MonthDefs = $defs; Engine = $eng; CostDetailsScopes = $(if ($eng -eq 'CostDetails') { @($cdScopes) } else { @() })

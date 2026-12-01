@@ -79,7 +79,7 @@ while ($listener.IsListening) {
     $path = $req.Url.AbsolutePath
     $query = [System.Web.HttpUtility]::ParseQueryString($req.Url.Query)
     $body = if ($req.HasEntityBody) { [System.IO.StreamReader]::new($req.InputStream).ReadToEnd() } else { '' }
-    if ($LogPath) { Add-Content -LiteralPath $LogPath -Value ("{0} {1} {2}" -f $req.HttpMethod, $req.Url.PathAndQuery, $(if ($body.Length -gt 200) { $body.Substring(0, 200) } else { $body })) }
+    if ($LogPath) { Add-Content -LiteralPath $LogPath -Value ("{0} {1} {2}" -f $req.HttpMethod, $req.Url.PathAndQuery, $(if ($body.Length -gt 1000) { $body.Substring(0, 1000) } else { $body })) }
     try {
         if ($path -eq '/shutdown') { Send-Text $ctx 200 'bye' 'text/plain' $null; break }
 
@@ -127,6 +127,9 @@ while ($listener.IsListening) {
 
         if ($path -match '/providers/Microsoft.CostManagement/query$') {
             $script:queryCalls++
+            if ($path -like '/providers/Microsoft.Management/*' -and $FailFlag -and ((Test-Path -LiteralPath "$FailFlag.mgdeny") -or ((Test-Path -LiteralPath "$FailFlag.mgdenygrouped") -and $body -match '"grouping"'))) {
+                Send-Json $ctx 401 @{ error = @{ code = 'RBACAccessDenied'; message = 'The client does not have authorization to perform action. Request ID: NoHttpContext' } } $null; continue
+            }
             if ($query['$top']) { Send-Json $ctx 400 @{ error = @{ code = 'BadRequest'; message = 'Invalid query parameter $top' } } $null; continue }
             if (-not $script:throttled -and $path -match '^/subscriptions/' -and $body -match 'grouping') { $script:throttled = $true; Send-Json $ctx 429 @{ error = @{ code = '429'; message = 'Too many requests' } } @{ 'x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after' = '1' }; continue }
             $b = $body | ConvertFrom-Json

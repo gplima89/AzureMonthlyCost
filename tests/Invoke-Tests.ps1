@@ -155,6 +155,13 @@ function Test-RunOutputs {
             Assert-True ($names[0] -eq 'Summary' -and $names[-1] -eq 'TrendForecast') "$Label Summary is first and TrendForecast is last"
             $pivots = @($zip.Entries | Where-Object FullName -like 'xl/pivotTables/*.xml')
             Assert-True ($pivots.Count -ge 3) "$Label has pivot tables ($($pivots.Count))"
+            foreach ($pe in $pivots) {
+                $ptXml = [System.IO.StreamReader]::new($pe.Open()).ReadToEnd()
+                $locRow = [int]([regex]::Match($ptXml, '<location ref="[A-Z]+(\d+)').Groups[1].Value)
+                $pageCount = ([regex]::Matches($ptXml, '<pageField ')).Count
+                $firstFilterRow = $locRow - $(if ($pageCount -gt 0) { $pageCount + 1 } else { 0 })
+                Assert-True ($firstFilterRow -ge 2) "$Label $($pe.Name): report filters ($pageCount) start at row $firstFilterRow, below the title in row 1"
+            }
             $cache = @($zip.Entries | Where-Object FullName -like 'xl/pivotCache/pivotCacheDefinition*.xml') | Select-Object -First 1
             $cacheXml = [System.IO.StreamReader]::new($cache.Open()).ReadToEnd()
             Assert-True ($cacheXml -match 'refreshOnLoad="1"') "$Label pivot caches refresh on open"
@@ -167,8 +174,35 @@ function Test-RunOutputs {
     }
 }
 
+function Test-PivotsRenderInExcel {
+    # Opens the workbook read-only in a hidden Excel instance (if installed) and checks that every pivot actually renders.
+    param([string]$Path, [string]$Label)
+    try { $xl = New-Object -ComObject Excel.Application -ErrorAction Stop } catch { Write-Host "  SKIP  $Label Excel rendering check (Excel not installed)" -ForegroundColor Yellow; return }
+    $retry = { param($s) for ($i = 0; $i -lt 60; $i++) { try { return & $s } catch { if ($_.Exception.Message -match '0x80010001|0x8001010A|RPC_E_CALL_REJECTED') { Start-Sleep -Milliseconds 500 } else { throw } } }; throw 'Excel stayed busy' }
+    try {
+        $xl.Visible = $false; $xl.DisplayAlerts = $false
+        # Open can be "rejected" while Excel refreshes the pivots on load even though the file did open.
+        $wb = $null
+        try { $wb = $xl.Workbooks.Open($Path, 0, $true) } catch { Write-Verbose "Open returned: $($_.Exception.Message)" }
+        $deadline = [datetime]::UtcNow.AddSeconds(60)
+        while ([datetime]::UtcNow -lt $deadline) { try { if ($xl.Ready -and $xl.Workbooks.Count -ge 1) { break } } catch { Write-Verbose 'Excel busy' }; Start-Sleep -Milliseconds 500 }
+        if (-not $wb) { $wb = & $retry { $xl.Workbooks.Item(1) } }
+        foreach ($n in 'BySubscription', 'ByResourceGroup', 'ByManagementGroup') {
+            $ws = & $retry { $wb.Worksheets.Item($n) }
+            $pt = & $retry { $ws.PivotTables(1) }
+            $rows = & $retry { $pt.TableRange1.Rows.Count }
+            $addr = & $retry { $pt.TableRange2.Address() }
+            Assert-True ($rows -gt 2 -and $addr -notmatch '^\$A\$1:') "$Label pivot '$n' renders in Excel ($addr, $rows body rows)"
+        }
+        & $retry { $wb.Close($false) } | Out-Null
+    }
+    catch { Assert-True $false "$Label Excel rendering check failed: $($_.Exception.Message)" }
+    finally { try { $xl.Quit() } catch { }; [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xl) }
+}
+
+function Get-MockCallCount { param([string]$Pattern) if (Test-Path -LiteralPath $mockLog) { @(Select-String -LiteralPath $mockLog -Pattern $Pattern).Count } else { 0 } }
+
 try {
-    # CheckOnly
     $before = @(Get-ChildItem -LiteralPath $tmpRoot -Recurse -Directory -Filter 'AzureCostReport_*').Count
     $r = Invoke-Report 'checkonly' ($common + '-CheckOnly')
     Assert-True ($r.Log -match 'Preflight passed') 'CheckOnly preflight passes against the mock'
@@ -232,6 +266,43 @@ try {
     $r = Invoke-Report 'costdetails-billing' ($common + @('-CostDetailsScope', $MockBillingAccount))
     Test-RunOutputs $r 'Cost Details (billing scope)' -ExpectReconciliation
     $billingRun = $r.Run
+    if ($billingRun) { Test-PivotsRenderInExcel (Get-ChildItem -LiteralPath $billingRun.FullName -Filter '*.xlsx' | Select-Object -First 1).FullName 'Cost Details (billing scope)' }
+
+    # 3b. No Cost Management access at the summary scope: the access check detects it, the queries are skipped, one warning
+    Set-Content -LiteralPath "$failFlag.mgdeny" -Value 'x'
+    $before = Get-MockCallCount 'managementGroups/.*/query'
+    $r = Invoke-Report 'mgdeny' ($common + @('-Engine', 'Query'))
+    Remove-Item -LiteralPath "$failFlag.mgdeny"
+    if ($r.Run) {
+        $st = Get-Content -Raw (Join-Path $r.Run.FullName 'run.json') | ConvertFrom-Json
+        Assert-True ($st.Status -eq 'Completed') "Denied summary scope does not affect run status (got $($st.Status))"
+        $jobs = Import-Csv (Join-Path $r.Run.FullName 'output\CollectionJobs.csv')
+        Assert-True (@($jobs | Where-Object Kind -EQ 'Scope').Count -eq 0) 'No scope-summary jobs scheduled after the access check found a denial'
+        $errs = @(Import-Csv (Join-Path $r.Run.FullName 'output\Errors.csv'))
+        Assert-True ($errs.Count -eq 1 -and $errs[0].Stage -eq 'Summary scope') "Exactly one summary-scope warning (got $($errs.Count))"
+        $calls = (Get-MockCallCount 'managementGroups/.*/query') - $before
+        Assert-True ($calls -eq 1) "Management group queried only once, by the access check (got $calls)"
+        Assert-True ($r.Log -match 'Summary scope .*Warn') 'Access check reports the denied summary scope as a warning'
+    }
+
+    # 3c. Denial only on real queries (the access check passes): stop after the first denial, no retries, one warning per scope
+    Set-Content -LiteralPath "$failFlag.mgdenygrouped" -Value 'x'
+    $before = Get-MockCallCount 'managementGroups/.*/query.*"grouping"'
+    $r = Invoke-Report 'mgdeny-run' ($common + @('-Engine', 'Query'))
+    Remove-Item -LiteralPath "$failFlag.mgdenygrouped"
+    if ($r.Run) {
+        $st = Get-Content -Raw (Join-Path $r.Run.FullName 'run.json') | ConvertFrom-Json
+        Assert-True ($st.Status -eq 'Completed') "Denied optional queries do not affect run status (got $($st.Status))"
+        $jobs = Import-Csv (Join-Path $r.Run.FullName 'output\CollectionJobs.csv')
+        $scopeJobs = @($jobs | Where-Object Kind -EQ 'Scope')
+        Assert-True ($scopeJobs.Count -eq 9 -and @($scopeJobs | Where-Object State -NE 'Failed').Count -eq 0) "All 9 scope-summary jobs ended as Failed ($($scopeJobs.Count) jobs)"
+        $calls = (Get-MockCallCount 'managementGroups/.*/query.*"grouping"') - $before
+        Assert-True ($calls -ge 1 -and $calls -lt 9) "Stopped calling the denied scope early ($calls of 9 queries sent; no retries)"
+        $errs = @(Import-Csv (Join-Path $r.Run.FullName 'output\Errors.csv'))
+        Assert-True ($errs.Count -le 2) "Denials reported once per scope, not once per job ($($errs.Count) warning rows)"
+        $mt = Import-Csv (Join-Path $r.Run.FullName 'output\MonthlyTotals.csv')
+        Assert-Close ([double]($mt | Where-Object Month -EQ $monthLabels[0]).Cost) (Get-MockExpectedTotal 0) 'Cost data unaffected by the denied summary scope'
+    }
 
     # 4. Partial failure then resume
     Set-Content -LiteralPath $failFlag -Value 'fail'

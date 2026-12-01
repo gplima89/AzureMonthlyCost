@@ -106,7 +106,7 @@ All access is **read-only**.
 | Subscription discovery, inventory, Advisor (Resource Graph) | **Reader** on the subscriptions or management group (ideally the tenant root management group). |
 | Per-subscription cost (Query / Cost Details) | **Cost Management Reader** (or Reader) on each subscription. |
 | Billing-scope Cost Details (`-CostDetailsScope`) | **EA**: Enterprise Administrator (read-only) or an enrollment reader role on the billing account. **MCA**: Billing account/profile **reader**. |
-| Scope summary / reconciliation | Cost Management Reader on the management group (EA/PAYG), or a billing reader role on the billing scope. |
+| Scope summary / reconciliation (optional) | Cost Management Reader on the management group (EA/PAYG), or a billing reader role on the billing scope. Without it, `-CheckOnly` shows a **Warn** and the run skips these queries; the cost data is unaffected. |
 
 > What you see is limited by RBAC. Subscription-scope collection includes only the subscriptions this identity can see. Billing-scope collection includes everything billed to that scope.
 
@@ -198,7 +198,7 @@ How filters work with the **Query engine** (and Cost Details → Query fallback)
 | `-QueryEngineMaxSubscriptions` | 25 | `Auto` uses the Query engine up to this many subscriptions. |
 | `-NoQueryFallback` | off | Disable the Cost Details → Query fallback. It is also disabled automatically when filters cannot be applied to Query data. |
 | `-QuerySecondaryDimension` | `MeterCategory` | Second grouping for the Query engine (`ServiceName`, `ResourceLocation`, `PricingModel`, `ChargeType`, `None`). |
-| `-SummaryScope` / `-SkipScopeSummary` | auto | Scope(s) for reconciliation and breakdowns. Default: billing scope, then management group(s), then the tenant root group. |
+| `-SummaryScope` / `-SkipScopeSummary` | auto | Scope(s) for reconciliation and breakdowns. Default: billing scope, then management group(s), then the tenant root group. The prerequisite check tests access first; scopes you cannot read are skipped with one warning. |
 | `-SkipInventory` / `-SkipAdvisor` | off | Skip the Resource Graph enrichment. |
 | `-AuthMode` | `Auto` | `AzPowerShell` or `AzCli`. |
 | `-ResourceManagerUrl` | public cloud | For example `https://management.usgovcloudapi.net`. |
@@ -329,7 +329,7 @@ pwsh -File .\tests\Invoke-Tests.ps1             # unit + integration (≈ 3 minu
 pwsh -File .\tests\Invoke-Tests.ps1 -UnitOnly   # engine unit tests only
 ```
 
-Covered: CSV parsing edge cases (quotes, embedded newlines, blank lines, bad numbers), EA/MCA date and tag formats, filters and wildcards, Query page conversion and malformed responses, forecast math, throttle header handling, Resource Graph paging beyond 1,000 rows, Query `nextLink` paging, `$top` rejection recovery, tenant-wide 429 retry, Query `204 No Content`, Cost Details submit/poll/download with size verification, fallback to Query, billing scope, rejection of nested billing scopes and of filters the Query engine cannot apply, totals matched to independently computed values, reconciliation, top movers and anomalies, partial failure and resume, detection and re-download of missing report files, offline rebuild with the mock stopped, workbook structure (tab order, pivot tables refreshing on open, no formulas), and formula-injection handling.
+Covered: CSV parsing edge cases (quotes, embedded newlines, blank lines, bad numbers), EA/MCA date and tag formats, filters and wildcards, Query page conversion and malformed responses, forecast math, throttle header handling, Resource Graph paging beyond 1,000 rows, Query `nextLink` paging, `$top` rejection recovery, tenant-wide 429 retry, Query `204 No Content`, Cost Details submit/poll/download with size verification, fallback to Query, billing scope, rejection of nested billing scopes and of filters the Query engine cannot apply, totals matched to independently computed values, reconciliation, top movers and anomalies, partial failure and resume, detection and re-download of missing report files, offline rebuild with the mock stopped, workbook structure (tab order, pivot tables refreshing on open, report filters below the title, no formulas), **pivot tables actually rendering in Excel** (when Excel is installed; skipped otherwise), denied summary scope detected by the access check, single warning and no retries when a scope is denied mid-run, and formula-injection handling.
 
 ---
 
@@ -340,7 +340,10 @@ Covered: CSV parsing edge cases (quotes, embedded newlines, blank lines, bad num
 | `No usable Azure authentication context` | Not signed in, or the wrong tool | `Connect-AzAccount -Tenant <id>` or `az login --tenant <id>`; force a tool with `-AuthMode`. |
 | `Authentication` passes but 0 subscriptions | Wrong tenant or no Reader role | Check `-TenantId`; ask for Reader on the management group or subscriptions. |
 | `HTTP 401` mid-run | Token expired or revoked | The script refreshes tokens automatically. If it persists, sign in again and use `-ResumePath`. |
-| `HTTP 403 AuthorizationFailed` on cost calls | Missing Cost Management Reader or billing role | Grant the role (see [Permissions](#permissions)), then `-ResumePath`. |
+| `HTTP 403 AuthorizationFailed` or `HTTP 401 RBACAccessDenied` on cost calls | Missing Cost Management Reader or billing role. Cost Management reports RBAC denials as **401**, which is not a token problem. | Grant the role (see [Permissions](#permissions)), then `-ResumePath`. Denials are not retried; after the first one, the remaining jobs for that scope are skipped and reported in one warning. |
+| `Summary scope … No Cost Management access` warning (often the tenant root group) | You can read your subscriptions but not the management group used for reconciliation and pricing breakdowns | Optional data only. Grant Cost Management Reader there, pass a management group you can read with `-SummaryScope`, or silence it with `-SkipScopeSummary`. |
+| BySubscription / ByResourceGroup tab is empty (workbooks from before the fix) | Report filters overlapped the title row, so Excel would not draw the pivot | Fixed. Recreate older workbooks with `-RebuildFromPath <run folder>`. |
+| The .xlsx can no longer be read by scripts after saving it in Excel | A sensitivity label with encryption was applied when it was saved | Expected under your organization's policy. Keep the generated original, or recreate it with `-RebuildFromPath`. |
 | `Cost Details unavailable (HTTP 400) … Query API used` | Offer not supported by Cost Details (PAYG, MSDN, some CSP) | Expected; the Query fallback covers it. It is slower because of QPU limits. |
 | Many `429` responses, slow progress | Tenant QPU or Consumption throttling (other tools share the quota) | Let it run (it backs off automatically), lower `-QpuBudgetPercent`/`-MaxConcurrency`, or use billing-scope Cost Details. |
 | `The Cost Details API only serves the last 13 months` | Window too old | Reduce `-Months`/`-EndMonth`, or use `-Engine Query` (up to 37 months, slower). |
