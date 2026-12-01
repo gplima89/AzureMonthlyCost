@@ -16,6 +16,7 @@ $listener.Prefixes.Add("$base/")
 $listener.Start()
 $ops = @{}
 $script:queryCalls = 0
+$script:costDetailsThrottled = $false
 $resources = @{}
 for ($s = 0; $s -lt $MockSubs.Count; $s++) { $resources[$s] = @(for ($i = 0; $i -lt $MockSubs[$s].Count; $i++) { Get-MockResource $s $i }) }
 
@@ -166,6 +167,11 @@ while ($listener.IsListening) {
 
         if ($path -match '^(.*)/providers/Microsoft.CostManagement/generateCostDetailsReport$') {
             $scope = $Matches[1]
+            if (-not $script:costDetailsThrottled) {
+                $script:costDetailsThrottled = $true
+                Send-Json $ctx 429 @{ error = @{ code = '429'; message = 'Too many requests. Please retry after 6 second(s)' } } @{ 'Retry-After' = '6' }
+                continue
+            }
             $month = [regex]::Match($body, '"start"\s*:\s*"(\d{4}-\d{2})').Groups[1].Value
             if ($scope -match '^/subscriptions/([^/]+)$') {
                 $s = SubIndex $Matches[1]

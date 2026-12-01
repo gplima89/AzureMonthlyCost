@@ -118,6 +118,7 @@ $script:Auth = $null
 $script:QueryAggName = 'Cost'
 $script:QueryUseTop = $true
 $script:PauseUntil = @{ Query = [datetime]::MinValue; CostDetails = [datetime]::MinValue }
+$script:ScopePauseUntil = @{}
 $script:DeniedScopes = @{}
 $script:SummaryAccess = @{}
 $script:QpuLog = [System.Collections.Generic.Queue[object]]::new()
@@ -188,7 +189,7 @@ function Get-RetryDelaySeconds {
     param([AzCostReport.HttpResult]$Result, [int]$Attempt)
     $ra = $Result.GetRetryAfterSeconds()
     $backoff = [math]::Min(300, 5 * [math]::Pow(2, [math]::Max(0, $Attempt - 1)))
-    $base = if ($ra -gt 0) { $ra } else { $backoff }
+    $base = [math]::Max($ra, $backoff)
     return [int][math]::Ceiling($base + (Get-Random -Minimum 0.0 -Maximum 3.0))
 }
 
@@ -889,13 +890,19 @@ function Set-JobRetry {
     $Job.Attempts++
     $script:Stats.Retries++
     if ($Result.Status -eq 429) { $script:Stats.Throttled++ }
-    if ($Job.Attempts -gt $MaxRetries) { Set-JobFailed $Job "Gave up after $($Job.Attempts) attempts: HTTP $($Result.Status) $($Result.ShortBody(500))" $Result.Status; return }
     $wait = Get-RetryDelaySeconds $Result $Job.Attempts
     $until = [datetime]::UtcNow.AddSeconds($wait)
-    if ($Result.Status -eq 429 -and $Result.IsTenantWideThrottle()) {
-        if ($until -gt $script:PauseUntil[$Api]) { $script:PauseUntil[$Api] = $until }
-        Write-Log -Level DEBUG "$Api tenant-wide throttle; pausing $Api calls for ${wait}s"
+    if ($Result.Status -eq 429) {
+        if ($Result.IsTenantWideThrottle()) {
+            if ($until -gt $script:PauseUntil[$Api]) { $script:PauseUntil[$Api] = $until }
+            Write-Log -Level DEBUG "$Api tenant-wide throttle; pausing $Api calls for ${wait}s"
+        }
+        else {
+            $key = "$Api|$($Job.ScopeKey)"
+            if ($until -gt $script:ScopePauseUntil[$key]) { $script:ScopePauseUntil[$key] = $until }
+        }
     }
+    if ($Job.Attempts -gt $MaxRetries) { Set-JobFailed $Job "Gave up after $($Job.Attempts) attempts: HTTP $($Result.Status) $($Result.ShortBody(500))" $Result.Status; return }
     $Job.NotBefore = $until
     Write-Log -Level DEBUG "$($Job.Id): HTTP $($Result.Status), retry $($Job.Attempts) in ${wait}s"
 }
@@ -1056,9 +1063,10 @@ function Complete-CostDetailsCall {
     }
     # Poll phase
     if ($R.Status -eq 202) {
+        $Job.Attempts = 0
         $Job.Polls++
         if ($Job.Polls -gt 1440) { Set-JobFailed $Job 'Report not ready after 1440 polls.' 202; return }
-        $Job.NotBefore = [datetime]::UtcNow.AddSeconds([math]::Min(300, [math]::Max(15, $R.GetRetryAfterSeconds())))
+        $Job.NotBefore = [datetime]::UtcNow.AddSeconds([math]::Max(15, $R.GetRetryAfterSeconds()))
         return
     }
     if ($R.Status -eq 200) { Set-CostDetailsResult $Job $R.Body; return }
@@ -1100,6 +1108,8 @@ function Invoke-TryStartJob {
     $now = $C.Now
     if ($Job.Busy -or $Job.State -in 'Done', 'Failed' -or $Job.NotBefore -gt $now) { return 'not-ready' }
     if ($script:DeniedScopes.ContainsKey($Job.ScopeKey)) { Skip-DeniedJob $Job; return 'not-ready' }
+    $api = if ($Job.State -eq 'Ready') { 'Query' } else { 'CostDetails' }
+    if ($Job.State -ne 'Download' -and $script:ScopePauseUntil["$api|$($Job.ScopeKey)"] -gt $now) { return 'blocked-scope' }
     switch ($Job.State) {
         'Ready' {
             if ($C.Api -ge $MaxConcurrency -or $script:PauseUntil.Query -gt $now -or -not (Test-QpuAvailable $C.Sums $Job.Qpu)) { return 'blocked-global' }
@@ -1121,7 +1131,9 @@ function Invoke-TryStartJob {
         'Submit' {
             if ($C.Api -ge $MaxConcurrency -or $script:PauseUntil.CostDetails -gt $now -or $C.Open -ge $MaxConcurrentReports) { return 'blocked-global' }
             if ([int]$C.PerScope[$Job.ScopeKey] -ge $MaxReportsPerScope) { return 'blocked-scope' }
+            if (-not (Test-ScopeSlot $Job.ScopeKey)) { return 'blocked-scope' }
             $body = [ordered]@{ metric = $script:Cfg.CostType; timePeriod = [ordered]@{ start = $Job.From; end = $Job.To } } | ConvertTo-Json -Compress
+            Register-ScopeCall $Job.ScopeKey
             Start-ApiCall $Job 'POST' "$($script:ArmUrl)$($Job.Scope)/providers/Microsoft.CostManagement/generateCostDetailsReport?api-version=$($script:ApiCostDetails)" $body $Inflight
             $C.Api++; $C.Open++; $C.PerScope[$Job.ScopeKey] = 1 + [int]$C.PerScope[$Job.ScopeKey]
             return 'started'

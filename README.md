@@ -206,7 +206,7 @@ How filters work with the **Query engine** (and Cost Details → Query fallback)
 | `-MaxConcurrentReports` / `-MaxReportsPerScope` | 12 / 2 | Concurrent Cost Details reports. |
 | `-MaxConcurrentDownloads` | 4 | Concurrent report downloads. |
 | `-QpuBudgetPercent` | 80 | Share of the tenant QPU quota this run may use. |
-| `-MaxCallsPerScopePerMinute` | 4 | Query API calls per scope per minute. |
+| `-MaxCallsPerScopePerMinute` | 4 | Query API calls and Cost Details submissions per scope per minute (polls are paced separately by `Retry-After`). |
 | `-MaxRetries` / `-RequestTimeoutSeconds` | 8 / 300 | Retry and timeout policy. |
 | `-ArgSubscriptionBatchSize` | 200 | Subscriptions per Resource Graph request. |
 
@@ -345,7 +345,8 @@ Covered: CSV parsing edge cases (quotes, embedded newlines, blank lines, bad num
 | BySubscription / ByResourceGroup tab is empty (workbooks from before the fix) | Report filters overlapped the title row, so Excel would not draw the pivot | Fixed. Recreate older workbooks with `-RebuildFromPath <run folder>`. |
 | The .xlsx can no longer be read by scripts after saving it in Excel | A sensitivity label with encryption was applied when it was saved | Expected under your organization's policy. Keep the generated original, or recreate it with `-RebuildFromPath`. |
 | `Cost Details unavailable (HTTP 400) … Query API used` | Offer not supported by Cost Details (PAYG, MSDN, some CSP) | Expected; the Query fallback covers it. It is slower because of QPU limits. |
-| Many `429` responses, slow progress | Tenant QPU or Consumption throttling (other tools share the quota) | Let it run (it backs off automatically), lower `-QpuBudgetPercent`/`-MaxConcurrency`, or use billing-scope Cost Details. |
+| Many `429` responses, slow progress | Tenant QPU or Consumption throttling (other tools share the quota) | Retries use exponential backoff plus jitter, never shorter than `Retry-After`. A 429 pauses other calls for the affected scope, or the API across the tenant when indicated by the throttle headers. For Cost Details, lower `-MaxConcurrentReports`, `-MaxReportsPerScope` and `-MaxCallsPerScopePerMinute`; for Query, lower `-QpuBudgetPercent`/`-MaxConcurrency`. Billing-scope Cost Details reduces the number of reports. |
+| `Gave up after 9 attempts: HTTP 429` | The default 8 retries were exhausted | Wait for competing cost collectors to finish, then use `.\Get-AzureCostReport.ps1 -ResumePath '<run folder>' -MaxConcurrentReports 2 -MaxReportsPerScope 1 -MaxCallsPerScopePerMinute 2 -MaxRetries 12`. Completed data is kept; only missing/failed work is collected. Saved scope, location filters and time window are reused. Persistent throttling still marks the run Partial; these settings do not guarantee quota availability. |
 | `The Cost Details API only serves the last 13 months` | Window too old | Reduce `-Months`/`-EndMonth`, or use `-Engine Query` (up to 37 months, slower). |
 | Reports stay `InProgress` for a long time | Very large billing scope | Normal for big months. The script polls with `Retry-After`; resume later if interrupted. |
 | Download fails with HTTP 403/404 | Report link expired | The script requests a new report automatically (up to 3 times). |

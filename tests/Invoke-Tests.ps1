@@ -78,6 +78,68 @@ $r.Headers['x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after'] = '7'; $r.
 Assert-True ($r.GetRetryAfterSeconds() -eq 7 -and $r.IsTenantWideThrottle()) 'Longest retry-after wins; QPU throttle is tenant-wide'
 $r2 = [AzCostReport.HttpResult]::new(); $r2.Status = 429; $r2.Headers['x-ms-ratelimit-microsoft.costmanagement-entity-retry-after'] = '4'
 Assert-True (-not $r2.IsTenantWideThrottle()) 'Entity (scope) throttle is not tenant-wide'
+
+Write-Host "`n== Unit tests: scheduler throttling ==" -ForegroundColor Cyan
+& {
+    $tokens = $null; $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Get-AzureCostReport.ps1'), [ref]$tokens, [ref]$parseErrors)
+    Assert-True ($parseErrors.Count -eq 0) 'Report script parses successfully'
+    $names = @('Get-RetryDelaySeconds', 'Set-JobRetry', 'Set-JobFailed', 'New-CollectionJob',
+        'Test-ScopeSlot', 'Register-ScopeCall', 'Invoke-TryStartJob', 'Complete-CostDetailsCall', 'Test-PermissionDenied')
+    foreach ($fn in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        if ($fn.Name -in $names) { . ([scriptblock]::Create($fn.Extent.Text)) }
+    }
+    function Write-Log { param($Message, $Level) }
+    function Add-RunError { param($Stage, $Scope, $Month, $HttpStatus, $Message, [switch]$Warning) $script:TestRunErrors.Add($Message) }
+    function Start-ApiCall { param($Job, $Method, $Url, $Body, $Inflight) $script:TestApiCalls++ }
+    $script:Stats = @{ Retries = 0; Throttled = 0 }
+    $script:PauseUntil = @{ Query = [datetime]::MinValue; CostDetails = [datetime]::MinValue }
+    $script:ScopePauseUntil = @{}; $script:ScopeCalls = @{}; $script:DeniedScopes = @{}
+    $script:Cfg = @{ CostType = 'AmortizedCost' }
+    $script:TestRunErrors = [System.Collections.Generic.List[string]]::new()
+    $script:TestApiCalls = 0
+    $MaxRetries = 8; $MaxConcurrency = 8; $MaxConcurrentReports = 12; $MaxReportsPerScope = 2
+    $MaxCallsPerScopePerMinute = 2
+    $throttle = [AzCostReport.HttpResult]::new(); $throttle.Status = 429
+    $throttle.Headers['Retry-After'] = '6'
+    $delay = Get-RetryDelaySeconds $throttle 4
+    Assert-True ($delay -ge 40 -and $delay -le 43) 'Short Retry-After does not suppress exponential backoff'
+    $throttle.Headers['Retry-After'] = '600'
+    $delay = Get-RetryDelaySeconds $throttle 8
+    Assert-True ($delay -ge 600 -and $delay -le 603) 'Server Retry-After above the backoff cap is honoured'
+    $throttle.Headers['Retry-After'] = '6'
+    $job = New-CollectionJob @{ Id = 'test'; Kind = 'CostDetails'; State = 'Submit'; ScopeKey = 's1'; Scope = '/subscriptions/s1' }
+    Set-JobRetry $job $throttle 'CostDetails'
+    Assert-True ($job.Attempts -eq 1 -and $script:ScopePauseUntil['CostDetails|s1'] -gt [datetime]::UtcNow) '429 schedules a retry and pauses the affected scope'
+    $peer = New-CollectionJob @{ State = 'Submit'; ScopeKey = 's1' }
+    $c = @{ Now = [datetime]::UtcNow; Api = 0; Open = 0; PerScope = @{} }
+    Assert-True ((Invoke-TryStartJob $peer $c $null) -eq 'blocked-scope') 'Sibling report submissions obey the scope cooldown'
+    $peer.State = 'Poll'
+    Assert-True ((Invoke-TryStartJob $peer $c $null) -eq 'blocked-scope') 'Sibling report polls obey the scope cooldown'
+    $peer.State = 'Ready'
+    $c.Api = $MaxConcurrency
+    Assert-True ((Invoke-TryStartJob $peer $c $null) -eq 'blocked-global') 'Cost Details scope cooldown does not pause the Query API'
+    $c.Api = 0
+    $other = New-CollectionJob @{ State = 'Submit'; ScopeKey = 's2'; Scope = '/subscriptions/s2' }
+    Assert-True ((Invoke-TryStartJob $other $c $null) -eq 'started') 'Scope throttle does not block another subscription'
+    $null = Invoke-TryStartJob $other $c $null
+    Assert-True ((Invoke-TryStartJob $other $c $null) -eq 'blocked-scope' -and $script:TestApiCalls -eq 2) 'Cost Details submissions obey the per-scope per-minute limit'
+    $script:ScopeCalls['s2'].Clear()
+    $script:ScopeCalls['s2'].Enqueue([datetime]::UtcNow.AddSeconds(-61))
+    Assert-True (Test-ScopeSlot 's2') 'Expired submission rate-limit entries release their slots'
+    $job.Attempts = $MaxRetries
+    Set-JobRetry $job $throttle 'CostDetails'
+    Assert-True ($job.State -eq 'Failed' -and $script:TestRunErrors.Count -eq 1 -and $script:ScopePauseUntil['CostDetails|s1'] -gt [datetime]::UtcNow.AddSeconds(299)) 'Exhausted retries report failure and still protect sibling jobs with a cooldown'
+    $throttle.Headers['x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after'] = '7'
+    $job = New-CollectionJob @{ State = 'Ready'; ScopeKey = 's3' }
+    Set-JobRetry $job $throttle 'Query'
+    Assert-True ($script:PauseUntil.Query -gt [datetime]::UtcNow -and $script:PauseUntil.CostDetails -eq [datetime]::MinValue) 'Tenant-wide throttle pauses only the affected API'
+    $ok = [AzCostReport.HttpResult]::new(); $ok.Status = 202; $ok.Headers['Retry-After'] = '600'
+    $poll = New-CollectionJob @{ State = 'Poll'; Attempts = 7 }
+    Complete-CostDetailsCall $poll $ok
+    Assert-True ($poll.Attempts -eq 0 -and $poll.Polls -eq 1) 'Successful poll resets the consecutive failure count'
+    Assert-True ($poll.NotBefore -gt [datetime]::UtcNow.AddSeconds(599)) 'Polling does not truncate a long server Retry-After'
+}
 #endregion
 
 if ($UnitOnly) { Write-Host "`nUnit tests: $script:Pass passed, $script:Fail failed"; if (-not $KeepOutput) { Remove-Item -Recurse -Force $tmpRoot }; exit [int]($script:Fail -gt 0) }
@@ -226,6 +288,8 @@ try {
     $r = Invoke-Report 'costdetails-sub' ($common + @('-Engine', 'CostDetails'))
     Test-RunOutputs $r 'Cost Details (per subscription)' -ExpectReconciliation
     if ($r.Run) {
+        $cdState = Get-Content -Raw (Join-Path $r.Run.FullName 'run.json') | ConvertFrom-Json
+        Assert-True ([int]$cdState.Stats.Throttled -ge 1 -and [int]$cdState.Stats.Retries -ge 1) 'Cost Details recovered from HTTP 429 and completed with correct totals'
         $jobs = Import-Csv (Join-Path $r.Run.FullName 'output\CollectionJobs.csv')
         Assert-True (@($jobs | Where-Object { $_.Note -like 'Cost Details unavailable*' }).Count -eq 3) 'Unsupported subscription fell back to the Query API for each month'
         Assert-True (@(Get-ChildItem -Recurse -LiteralPath (Join-Path $r.Run.FullName 'data\costdetails') -Filter 'part_*.csv').Count -eq 12) 'Report blobs downloaded to disk (2 subs x 3 months x 2 blobs)'
