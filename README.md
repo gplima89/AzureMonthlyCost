@@ -353,6 +353,7 @@ Covered: CSV parsing edge cases (quotes, embedded newlines, blank lines, bad num
 | `Resource Graph count drift` warning | Resources created or deleted during the scan | Informational; for exact counts run in a quiet window. |
 | `Reconciliation` mismatches | Filters applied, data refreshed between calls, or missing detail | Check `Errors`. Small differences are usually refresh timing; resume or re-run otherwise. |
 | `Preflight: Output folder` fails or low disk warning | No write access or too little free space | Use `-OutputPath` on a larger or writable volume. |
+| Aggregation fails with `Cannot convert argument "val2"` / `System.Int32` in `Math.Max` | Older progress calculation overflows when total input exceeds 2,147,483,647 bytes | Update the script, then run `.\Get-AzureCostReport.ps1 -RebuildFromPath '<run folder>'` to aggregate existing downloads offline. If collection was incomplete, use `-ResumePath` instead. Keep the raw data; no re-download is needed for complete, valid files. |
 | Out of memory or very slow Excel save | Huge RawData or PivotSource | Lower `-MaxExcelRawRows` / `-MaxPivotSourceRows`, or use `-SkipExcel`; rebuild later with `-RebuildFromPath`. |
 | Workbook not found but CSVs exist | Excel step failed (for example the file is locked) | Close Excel and run `-RebuildFromPath`. A `.partial.xlsx` is never left as a final report. |
 | Proxy or TLS errors (`HttpRequestException`) | Corporate proxy | The script uses the system proxy. Configure `HTTPS_PROXY` or the WinHTTP proxy. Never disable TLS validation. |

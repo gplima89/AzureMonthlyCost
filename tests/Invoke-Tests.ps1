@@ -79,6 +79,34 @@ Assert-True ($r.GetRetryAfterSeconds() -eq 7 -and $r.IsTenantWideThrottle()) 'Lo
 $r2 = [AzCostReport.HttpResult]::new(); $r2.Status = 429; $r2.Headers['x-ms-ratelimit-microsoft.costmanagement-entity-retry-after'] = '4'
 Assert-True (-not $r2.IsTenantWideThrottle()) 'Entity (scope) throttle is not tenant-wide'
 
+Write-Host "`n== Unit tests: aggregation progress ==" -ForegroundColor Cyan
+& {
+    $tokens = $null; $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Get-AzureCostReport.ps1'), [ref]$tokens, [ref]$parseErrors)
+    $aggregation = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Aggregation' }, $true)
+    $progress = $aggregation.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Write-Progress' }, $true)
+    $parameter = $progress.Find({ param($node) $node -is [System.Management.Automation.Language.CommandParameterAst] -and $node.ParameterName -eq 'PercentComplete' }, $true)
+    $index = $progress.CommandElements.IndexOf($parameter)
+    $calculateProgress = [scriptblock]::Create($progress.CommandElements[$index + 1].Extent.Text)
+    $cases = @(
+        @{ Total = 0; Done = 0; Expected = 0 }
+        @{ Total = 100; Done = 25; Expected = 25 }
+        @{ Total = 2147483648L; Done = 1073741824L; Expected = 50 }
+        @{ Total = 51229284163L; Done = 0L; Expected = 0 }
+        @{ Total = 51229284163L; Done = 25614642081L; Expected = 50 }
+        @{ Total = 51229284163L; Done = 51229284163L; Expected = 100 }
+        @{ Total = 51229284163L; Done = 51229284164L; Expected = 100 }
+    )
+    $ProgressPreference = 'SilentlyContinue'
+    foreach ($case in $cases) {
+        $totalBytes = $case.Total; $doneBytes = $case.Done
+        $actual = & $calculateProgress
+        Assert-Close $actual $case.Expected "Aggregation progress for $doneBytes of $totalBytes bytes" 0.000001
+        Write-Progress -Id 3 -Activity 'Aggregation progress regression test' -PercentComplete $actual
+    }
+    Write-Progress -Id 3 -Activity 'Aggregation progress regression test' -Completed
+}
+
 Write-Host "`n== Unit tests: scheduler throttling ==" -ForegroundColor Cyan
 & {
     $tokens = $null; $parseErrors = $null

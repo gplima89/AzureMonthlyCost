@@ -1294,7 +1294,7 @@ function Invoke-Aggregation {
     foreach ($f in $files) {
         $i++
         $len = (Get-Item -LiteralPath $f.Path).Length
-        Write-Progress -Id 3 -Activity 'Aggregating cost data' -Status ("{0}/{1}: {2}" -f $i, $files.Count, (Split-Path $f.Path -Leaf)) -PercentComplete ([math]::Min(100, 100 * $doneBytes / [math]::Max(1, $totalBytes)))
+        Write-Progress -Id 3 -Activity 'Aggregating cost data' -Status ("{0}/{1}: {2}" -f $i, $files.Count, (Split-Path $f.Path -Leaf)) -PercentComplete ([math]::Min(100.0, 100.0 * $doneBytes / [math]::Max(1.0, [double]$totalBytes)))
         try {
             if ($f.Kind -eq 'Scope') { $null = $CostEngine.IngestScopeFile($f.Path, $f.Job.Dimension) }
             else {
